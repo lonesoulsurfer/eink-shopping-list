@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Install the E-Ink Shopping List Board</title>
+<title>Install House Helper</title>
 <script type="module" src="https://unpkg.com/esp-web-tools@10.4.0/dist/web/install-button.js?module"></script>
 <style>
   :root {
@@ -50,9 +50,9 @@
 </head>
 <body>
 <main>
-  <h1>Install the E-Ink Shopping List Board</h1>
-  <p class="lead">Install the firmware straight from this page. No Arduino IDE, no libraries and no settings to get right.
-    Firmware version <strong id="ver">1.0.1</strong>.</p>
+  <h1>Install House Helper</h1>
+  <p class="lead">The e-ink kitchen board: shopping list, family calendar and share price. Install the firmware straight from this page. No Arduino IDE, no libraries and no settings to get right.
+    Firmware version <strong id="ver">2.1.0</strong>.</p>
 
   <div class="card">
     <h2 style="margin-top:0">You'll need</h2>
@@ -81,17 +81,19 @@
   <ol>
     <li><strong>Hold down the BOOT button</strong> (the middle button on the board) while you plug the board into your computer with the USB-C cable, then let go. This puts the board into install mode. Without it, the board usually won't show up in the list.</li>
     <li>Click <strong>Install</strong>, then choose the board in the list that pops up (it's usually called "USB JTAG/serial debug unit" or shows a COM port), and click <strong>Connect</strong>.</li>
-    <li>Click <strong>Install E-Ink Shopping List Board</strong>.</li>
+    <li>Click <strong>Install House Helper</strong>.</li>
     <li>You'll be asked about erasing the device:
       <ul>
         <li><strong>First time installing on this board:</strong> tick <strong>Erase</strong>. It clears out whatever was on the board before.</li>
-        <li><strong>Updating a board that's already running the shopping list:</strong> leave Erase <strong>unticked</strong>, or you'll lose your list, WiFi and email settings.</li>
+        <li><strong>Updating a board that's already set up</strong> (including one running the older shopping-list-only firmware): leave Erase <strong>unticked</strong>, or you'll lose your list, WiFi and other settings.</li>
       </ul>
     </li>
     <li>Wait about a minute. When it's done, the installer window closes by itself and a green <strong>Installed</strong> box appears on this page. Then <strong>unplug the board and plug it back in</strong> to start it.</li>
   </ol>
 
-  <div class="note">After a first install the screen shows <strong>"Setup needed"</strong>. Scan the QR code on the screen with your phone (or join the WiFi network <code>ShoppingList-Setup</code>) and enter your home WiFi. The full guide covers the rest.</div>
+  <div class="note">After a first install the screen shows <strong>"Setup needed"</strong>. Scan the QR code on the screen with your phone (or join the WiFi network <code>HouseHelper-Setup</code>), enter your home WiFi and pick your time zone. The full guide covers the rest, including adding your Google Calendar.</div>
+
+  <div class="note">Updating from the shopping-list-only firmware (1.x)? Your list and settings are kept. The web app's name changes to <code>http://househelper.local</code> (its IP address and the Join QR code stay the same). Open the web app's <strong>Calendar</strong> section afterwards to set your time zone and add a calendar.</div>
 
   <h2>If something goes wrong</h2>
   <ul>
