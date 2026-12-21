@@ -1,5 +1,11 @@
-// Shopping list e-ink board - LILYGO T5 4.7" E-Paper, ESP32-S3 touch version
-// ("T5-4.7-S3"). Not the older non-S3 T5 4.7, which needs different code.
+// House Helper - shopping list, family calendar and share price on an e-ink board.
+// LILYGO T5 4.7" E-Paper, ESP32-S3 touch version ("T5-4.7-S3"). Not the
+// older non-S3 T5 4.7, which needs different code.
+//
+// Upgrading from the shopping-list-only firmware (1.x): your list, everyday
+// items, WiFi and email settings are kept - they live in flash under the
+// same names. The network name changes to http://househelper.local and the
+// setup hotspot to "HouseHelper-Setup"; the board's IP address doesn't.
 //
 // ARDUINO IDE SETUP
 //   Board package: esp32 by Espressif, v2.0.5 to 2.0.15 (tested on 2.0.15).
@@ -25,17 +31,42 @@
 //   - WiFiManager by tzapu (tested with 2.0.17)
 //   - SensorLib (Library Manager) - GT911 touch driver. Pins for this board:
 //     SDA=18, SCL=17, TOUCH_INT=47 (from LilyGo's utilities.h).
+//   HTTPClient + WiFiClientSecure (built into the ESP32 core) - stock prices.
 //   QR codes use qrcode_ricmoo.h/.c in this folder, not an installed library:
 //   the ESP32 core has its own, different "qrcode.h" that clashes by name
 //   with Richard Moore's QRCode library, so it's renamed and kept local.
 //
 // SETUP - no code editing needed
-//   First boot opens a WiFi hotspot, "ShoppingList-Setup". Join it from a
+//   First boot opens a WiFi hotspot, "HouseHelper-Setup". Join it from a
 //   phone (or scan the QR on the screen) and a setup page opens. Enter your
-//   WiFi, plus optional extras: Pushover notifications, a Gmail account for
-//   the board's Send button, and a password for wireless (OTA) updates.
+//   WiFi, your time zone, plus optional extras: the Google Calendar link,
+//   Pushover notifications, a Gmail account for the board's Send button,
+//   and a password for wireless (OTA) updates.
 //   Re-run any time from the web app. See wifi_setup.h for how it behaves
 //   when the router is down or replaced.
+//
+// SHARE PRICE SCREEN (optional)
+//   In the web app's "Share price" section, paste a free Twelve Data API key
+//   (twelvedata.com). A button with the ticker (ANT by default) then appears
+//   on the board next to Calendar. It opens a screen with the price, the day's
+//   change, your holding's value and profit/loss in your own currency
+//   (HOME_CURRENCY in device_settings.h, converted at a live exchange rate)
+//   and a chart. Change the chart range
+//   with the 1D / 5D / 1M / Max buttons, or pinch (zoom out) and spread
+//   (zoom in) two fingers on the chart. The board goes back to the list by
+//   itself after STOCK_VIEW_TIMEOUT_MS. Set your time zone in the phone web app
+//   (Calendar section).
+
+// Version check: this file and device_settings.h must come from the same
+// release. If you see the error below, eink-shopping-list.ino is an older copy -
+// usually because the Arduino IDE had it open (and auto-saved it) while the
+// new files were being copied in. Close the IDE, copy the new files again,
+// then reopen.
+#define INO_BUILD 210
+#include "device_settings.h"
+#if FIRMWARE_BUILD != INO_BUILD
+#error "eink-shopping-list.ino doesn't match the other files (mixed versions). Close the Arduino IDE, copy ALL the new files in again, then reopen."
+#endif
 
 #include <WiFi.h>
 #include <ESPmDNS.h>
@@ -53,6 +84,9 @@
 #include "notify.h"
 #include "email_send.h"
 #include "send_request.h"
+#include "stock_data.h"
+#include <time.h>
+#include "calendar_sync.h"
 
 ListStore store;
 FavoritesStore favorites;
@@ -113,6 +147,47 @@ static bool setupScreenShowing = false;
 static bool noWifiShown = false;
 static const unsigned long NO_WIFI_STATUS_DELAY_MS = 60000;
 
+// --- Share price screen ---
+// A second view alongside the list. While it's showing, web edits to the
+// list don't redraw the panel (that would yank the chart away); the list is
+// redrawn with every change the moment you go back to it.
+enum View { VIEW_LIST, VIEW_STOCK };
+static View currentView = VIEW_LIST;
+static StockRange stockRange = RANGE_1D;
+static unsigned long stockViewSinceMs = 0;  // opened / last touched
+static String stockError;                   // last update failure, "" if none
+static String stockFootBuf;                 // backing store for stockFooter()
+static unsigned long stockRetryAtMs = 0;    // no automatic retry before this
+// Back to the list after this long untouched - it's the kitchen board's main
+// job. 0 = stay on the stock screen until List is tapped. Doesn't apply while
+// the market is open (and the last update worked): then the screen stays up
+// and keeps refreshing every 5 minutes until List is tapped or the market
+// shuts.
+static const unsigned long STOCK_VIEW_TIMEOUT_MS = 5UL * 60 * 1000;
+// After a failed update, wait this long before trying again on our own
+// (a tap on a range button still retries straight away).
+static const unsigned long STOCK_RETRY_MS = 2UL * 60 * 1000;
+
+// --- Calendar screens ---
+// Opened from the list's Calendar button. Read-only. Whatever screen is left
+// up stays up (CALENDAR_RETURN_TO_LIST_MINUTES = 0), so the 3-day view can
+// sit on the wall and be read in passing; it redraws at midnight to roll
+// the days forward, and when the calendar changes.
+enum CalScreen { CAL_NONE, CAL_AGENDA, CAL_MONTH, CAL_DAY };
+static CalScreen calScreen = CAL_NONE;
+static int calYear = 2026, calMonth = 1;   // month view's month
+static int64_t calDay = 0;                 // day view's day (days since 1970)
+static unsigned long calLastTouchMs = 0;
+static const unsigned long CAL_IDLE_MS = CALENDAR_RETURN_TO_LIST_MINUTES * 60UL * 1000;   // 0 = never
+static const int AGENDA_DAYS = 3;   // today + the next 2 days
+static const int CAL_MONTHS_BACK = 1, CAL_MONTHS_AHEAD = 12;
+// What the calendar screen last showed, to know when it needs redrawing.
+static uint32_t calShownSig = 0;
+static int64_t calShownToday = 0;
+static bool calRedrawPending = false;
+static unsigned long calRedrawDueMs = 0;
+static const unsigned long CAL_REDRAW_DELAY_MS = 2000;
+
 static volatile bool otaInProgress = false;
 static bool otaEnabled = false;
 
@@ -165,6 +240,9 @@ void startNetworkServices() {
   }
   web_server_begin(&store, &favorites);
   setupOTA();
+  // Clock: calendar_sync sets the time zone (from the web app) and starts
+  // NTP - for the calendar and the stock screen's "Updated 6:12pm" line.
+  calendar_sync_request();   // first calendar download (sets the clock first)
 }
 
 // Plain-text list for the email. Built from locked copies of both stores.
@@ -202,12 +280,111 @@ const char* currentStatusText(const String& currentBody) {
   return nullptr;
 }
 
+// --- Share price screen ---------------------------------------------------
+
+void redrawNow();  // below; closeStockView() needs it
+
+static const char* stockFooter() {
+  if (stockError.length() == 0) return nullptr;
+  stockFootBuf = "Couldn't update: " + stockError;
+  return stockFootBuf.c_str();
+}
+
+static void drawStock(const char* footer, bool quiet) {
+  StockScreen s;
+  s.configured = stock_configured();
+  s.quote = &stock_quote();
+  s.series = &stock_series(stockRange);
+  s.range = stockRange;
+  s.shares = config_get_stock_shares();
+  s.invested = config_get_stock_invested();
+  s.fxRate = stock_fx_rate();
+  // Same currency (e.g. a US board showing a US share): plain "$" everywhere.
+  // Different: "US$" on the price, "A$" on your holding, so they can't be mixed up.
+  const StockQuote& sq = stock_quote();
+  String cur = sq.currency.length() > 0 ? sq.currency : String("USD");
+  s.sameCurrency = (cur == HOME_CURRENCY);
+  static String priceSym;  // must outlive the draw call
+  priceSym = s.sameCurrency ? String("$") : (cur == "USD" ? String("US$") : cur + " ");
+  s.priceSymbol = priceSym.c_str();
+  s.homeSymbol = s.sameCurrency ? "$" : HOME_CURRENCY_SYMBOL;
+  // The reference line (IPO price) only means something for that one ticker.
+  if (STOCK_REF_PRICE > 0 && config_get_stock_symbol() == STOCK_DEFAULT_SYMBOL) {
+    s.refPrice = STOCK_REF_PRICE;
+    s.refLabel = STOCK_REF_LABEL;
+  }
+  s.statusText = footer;
+  s.quiet = quiet;
+  display_render_stock(s);
+}
+
+// Downloads whatever is out of date for the current range, then redraws.
+// With showProgress, the screen first shows "Updating..." (over the old
+// chart, if there is one) so a tap gets an instant response - the same
+// feedback-first approach as Send. That costs one extra refresh, so the
+// timed background updates skip it.
+static void updateStock(bool showProgress) {
+  if (!wifi_setup_connected()) {
+    stockError = "no WiFi";
+    drawStock(stockFooter(), false);
+    return;
+  }
+  if (showProgress) drawStock("Updating...", false);
+  String err;
+  if (stock_refresh(stockRange, err)) {
+    stockError = "";
+  } else {
+    stockError = err;
+    stockRetryAtMs = millis() + STOCK_RETRY_MS;
+  }
+  // Timed updates (no "Updating..." step) change only the pixels that
+  // differ - no full-panel flash. A tap always gets a clean full refresh.
+  drawStock(stockFooter(), !showProgress);
+}
+
+// Shows the stock screen for the current range: straight away if the data
+// is fresh, otherwise via a download.
+static void showStock() {
+  stockViewSinceMs = millis();
+  if (stock_configured() && stock_needs_refresh(stockRange)) {
+    updateStock(true);
+  } else {
+    drawStock(stockFooter(), false);
+  }
+}
+
+static void openStockView() {
+  currentView = VIEW_STOCK;
+  stockError = "";
+  showStock();
+}
+
+static void setStockRange(StockRange r) {
+  stockRange = r;
+  stockError = "";
+  showStock();
+}
+
+static void closeStockView() {
+  currentView = VIEW_LIST;
+  redrawPending = false;  // the redraw below includes any changes made meanwhile
+  redrawNow();
+}
+
 void redrawNow() {
+  if (currentView == VIEW_STOCK) {
+    drawStock(stockFooter(), false);
+    return;
+  }
   auto favs = favorites.getItems();
   auto items = store.getItems();
   int count;
   String body = buildListText(favs, items, count);
-  display_render(favs, items, config_email_enabled(), currentStatusText(body));
+  // The stock button only appears once an API key has been saved, so boards
+  // that don't use it look exactly as before.
+  String stockLabel = stock_configured() ? config_get_stock_symbol() : String("");
+  display_render(favs, items, config_email_enabled(), currentStatusText(body),
+                 stockLabel.c_str());
 }
 
 // Emails the list to recipient `index`. Blocking (~2-5s of SMTP, then one
@@ -313,7 +490,7 @@ void closePicker() {
   redrawNow();
 }
 
-// The Join QR uses the board's IP address rather than shoppinglist.local:
+// The Join QR uses the board's IP address rather than househelper.local:
 // many phones (a lot of Android ones in particular) can't look up .local
 // names, so the page just stays blank. The IP is read fresh each time, so
 // the code stays right even if the router hands out a new address.
@@ -338,6 +515,183 @@ static void closeQrScreen() {
   redrawNow();
 }
 
+// ---------------------------------------------------------------------------
+// Calendar
+
+static int64_t calToday() {
+  return calendar_time_valid() ? cal_day_of(cal_now_local()) : 0;
+}
+
+// Changes when what the calendar screen shows would change (new content,
+// first data, failure/recovery, set up/removed) - but not on every
+// re-download of an unchanged calendar.
+static uint32_t calSignature() {
+  CalSyncStatus st;
+  calendar_sync_status(st);
+  uint32_t sig = calendar_data_version() * 16u;
+  sig += st.hasData ? 1 : 0;
+  sig += st.state == CALSYNC_FAILED ? 2 : 0;
+  sig += st.state == CALSYNC_NOT_SET_UP ? 4 : 0;
+  sig += calendar_time_valid() ? 8 : 0;
+  return sig;
+}
+
+static int monthIndex(int y, int m) { return y * 12 + (m - 1); }
+
+static void calClamp() {
+  int64_t today = calToday();
+  if (today == 0) return;
+  int ty, tm, td;
+  cal_civil_from_days(today, ty, tm, td);
+  int now = monthIndex(ty, tm);
+  int idx = monthIndex(calYear, calMonth);
+  if (idx < now - CAL_MONTHS_BACK) idx = now - CAL_MONTHS_BACK;
+  if (idx > now + CAL_MONTHS_AHEAD) idx = now + CAL_MONTHS_AHEAD;
+  calYear = idx / 12;
+  calMonth = idx % 12 + 1;
+}
+
+static void calGoToThisMonth() {
+  int64_t today = calToday();
+  if (today == 0) return;
+  int d;
+  cal_civil_from_days(today, calYear, calMonth, d);
+}
+
+void renderCalendar() {
+  CalSyncStatus st;
+  calendar_sync_status(st);
+  int64_t today = calToday();
+  calShownSig = calSignature();
+  calShownToday = today;
+  calRedrawPending = false;
+
+  // Footer: when the copy on screen is from, plus anything worth knowing.
+  char footer[200] = "";
+  char okAt[24] = "", tryAt[16] = "";
+  if (st.hasData) cal_format_clock(st.lastOkLocal, okAt, sizeof okAt);
+  cal_format_clock(st.lastTryLocal, tryAt, sizeof tryAt);
+  if (st.hasData) {
+    if (cal_day_of(st.lastOkLocal) != today) {
+      int y, m, d;
+      cal_civil_from_days(cal_day_of(st.lastOkLocal), y, m, d);
+      char tmp[40];
+      snprintf(tmp, sizeof tmp, "%d/%d %s", d, m, okAt);
+      strlcpy(okAt, tmp, sizeof okAt);
+    }
+    if (st.state == CALSYNC_FAILED)
+      snprintf(footer, sizeof footer, "Couldn't update at %s (%s) - showing the %s copy", tryAt, st.error, okAt);
+    else
+      snprintf(footer, sizeof footer, "Updated %s", okAt);
+    size_t n = strlen(footer);
+    if (st.unsupportedRules)
+      n += snprintf(footer + n, sizeof footer - n, " - %u repeating event(s) shown once only",
+                    (unsigned)st.unsupportedRules);
+    if (st.otherTzEvents && n < sizeof footer)
+      snprintf(footer + n, sizeof footer - n, " - %u event(s) from another time zone",
+               (unsigned)st.otherTzEvents);
+  }
+
+  // Nothing to show yet: a message instead of the events.
+  const char* msg = nullptr;
+  const char* detail = nullptr;
+  if (st.state == CALSYNC_NOT_SET_UP) {
+    msg = "No calendar yet";
+    detail = "On a phone, open the House Helper page (tap Join on the list screen) "
+             "and paste your Google Calendar's secret address under Calendar.";
+  } else if (!st.hasData) {
+    if (st.state == CALSYNC_FAILED) {
+      msg = "Couldn't load the calendar";
+      detail = st.error;
+    } else if (st.state == CALSYNC_WAITING_WIFI || !wifi_setup_connected()) {
+      msg = "Waiting for WiFi...";
+    } else {
+      msg = "Loading the calendar...";
+      detail = "This takes a few seconds.";
+    }
+  }
+
+  std::vector<CalItem> items;
+  size_t more = 0;
+  if (calScreen == CAL_AGENDA) {
+    if (!msg) calendar_query(today * MIN_PER_DAY, (today + AGENDA_DAYS) * MIN_PER_DAY, 300, items, &more);
+    display_render_cal_agenda(items, today, AGENDA_DAYS, today, more, footer, msg, detail);
+  } else if (calScreen == CAL_MONTH) {
+    calClamp();
+    int64_t first;
+    int weeks;
+    cal_month_grid_range(calYear, calMonth, first, weeks);
+    if (!msg) calendar_query(first * MIN_PER_DAY, (first + weeks * 7) * MIN_PER_DAY, 2000, items, &more);
+    int ty, tm, td;
+    cal_civil_from_days(today, ty, tm, td);
+    int now = monthIndex(ty, tm), idx = monthIndex(calYear, calMonth);
+    display_render_cal_month(calYear, calMonth, items, today,
+                             idx > now - CAL_MONTHS_BACK, idx < now + CAL_MONTHS_AHEAD,
+                             footer, msg, detail);
+  } else if (calScreen == CAL_DAY) {
+    if (msg) {   // data vanished (link removed) while looking at a day
+      calScreen = CAL_AGENDA;
+      display_render_cal_agenda(items, today, AGENDA_DAYS, today, 0, footer, msg, detail);
+      return;
+    }
+    calendar_query(calDay * MIN_PER_DAY, (calDay + 1) * MIN_PER_DAY, 100, items, &more);
+    display_render_cal_day(calDay, items, today, more, footer);
+  }
+}
+
+static void openCalendar() {
+  calScreen = CAL_AGENDA;
+  calGoToThisMonth();
+  calLastTouchMs = millis();
+  // No download request here: the calendar refreshes every 15 minutes on
+  // its own, and a download started here would run alongside the refresh
+  // below (that overlap is what froze 2.0.0 - see panel_lock.h).
+  renderCalendar();
+}
+
+static void closeCalendar() {
+  calScreen = CAL_NONE;
+  calRedrawPending = false;
+  redrawPending = false;   // the redraw below includes any pending list changes
+  redrawNow();
+}
+
+static void calendarTap(const TouchTarget& t) {
+  calLastTouchMs = millis();
+  switch (t.type) {
+    case TOUCH_CAL_TO_LIST:
+      closeCalendar();
+      return;
+    case TOUCH_CAL_AGENDA:
+      calScreen = CAL_AGENDA;
+      break;
+    case TOUCH_CAL_MONTH:
+      calScreen = CAL_MONTH;
+      calGoToThisMonth();
+      break;
+    case TOUCH_CAL_PREV:
+    case TOUCH_CAL_NEXT: {
+      int idx = monthIndex(calYear, calMonth) + (t.type == TOUCH_CAL_NEXT ? 1 : -1);
+      calYear = idx / 12;
+      calMonth = idx % 12 + 1;
+      break;   // renderCalendar() clamps to the allowed range
+    }
+    case TOUCH_CAL_TODAY:
+      calGoToThisMonth();
+      break;
+    case TOUCH_CAL_DAY:
+      calDay = t.id.toInt();
+      calScreen = CAL_DAY;
+      break;
+    case TOUCH_CAL_BACK:
+      calScreen = CAL_MONTH;   // back to the month that was showing
+      break;
+    default:
+      return;
+  }
+  renderCalendar();
+}
+
 void setup() {
   Serial.begin(115200);
   delay(200);
@@ -352,6 +706,7 @@ void setup() {
   display_init();
   touch_init();
   config_load();
+  calendar_sync_begin();   // background task; waits for WiFi and the clock
 
   // Saved WiFi: show the list straight away - it's fully usable offline, and
   // WiFi connects in the background from loop(). No saved WiFi: show the
@@ -364,7 +719,7 @@ void setup() {
   }
   wifi_setup_start();  // returns immediately
 
-  Serial.printf("Shopping list board, firmware %s\n", FIRMWARE_VERSION);
+  Serial.printf("House Helper, firmware %s\n", FIRMWARE_VERSION);
   Serial.println("Ready (WiFi connecting in the background).");
 }
 
@@ -419,9 +774,25 @@ void loop() {
 
   // --- Physical touch on the e-ink glass ---
   TapPoint tap;
-  if (touch_poll(tap)) {
+  TouchEvent ev = touch_poll(tap);
+
+  // Pinch / spread on the stock screen: one step out / in through the ranges
+  // (1D <-> 5D <-> 1M <-> Max), redrawn once the fingers lift. E-ink can't
+  // animate a live zoom, so it jumps a step per gesture.
+  if (ev == TOUCH_EVENT_PINCH_IN || ev == TOUCH_EVENT_PINCH_OUT) {
+    Serial.println(ev == TOUCH_EVENT_PINCH_OUT ? "Gesture: spread (zoom in)"
+                                               : "Gesture: pinch (zoom out)");
+    if (currentView == VIEW_STOCK) {
+      int r = (int)stockRange + (ev == TOUCH_EVENT_PINCH_OUT ? -1 : 1);
+      if (r >= 0 && r < RANGE_COUNT) setStockRange((StockRange)r);
+      else stockViewSinceMs = millis();  // already at the end - just keep it open
+    }
+  }
+
+  if (ev == TOUCH_EVENT_TAP) {
     TouchTarget target;
     bool hit = display_hit_test(tap.x, tap.y, target);
+    if (currentView == VIEW_STOCK) stockViewSinceMs = millis();  // still being looked at
     // Handy when checking touch on a new board: if taps log "miss" with
     // coordinates offset from where you pressed, the touch swap/mirror
     // calibration in touch_input.cpp is off, not the hit targets.
@@ -431,8 +802,16 @@ void loop() {
                   : target.type == TOUCH_JOIN_BUTTON ? "join"
                   : target.type == TOUCH_SEND_BUTTON ? "send"
                   : target.type == TOUCH_PICK_RECIPIENT ? "pick-recipient"
-                  : target.type == TOUCH_CANCEL_PICKER ? "cancel-picker" : "close-qr");
-    if (hit) {
+                  : target.type == TOUCH_CANCEL_PICKER ? "cancel-picker"
+                  : target.type == TOUCH_STOCK_BUTTON ? "stock"
+                  : target.type == TOUCH_LIST_BUTTON ? "list"
+                  : target.type == TOUCH_STOCK_RANGE ? "range"
+                  : target.type == TOUCH_CLOSE_QR ? "close-qr"
+                  : target.type == TOUCH_OPEN_CALENDAR ? "calendar"
+                  : "calendar-nav");
+    if (hit && calScreen != CAL_NONE) {
+      calendarTap(target);
+    } else if (hit) {
       switch (target.type) {
         case TOUCH_FAVORITE: {
           bool nowNeeded = false;
@@ -459,7 +838,47 @@ void loop() {
         case TOUCH_CANCEL_PICKER:
           closePicker();
           break;
+        case TOUCH_STOCK_BUTTON:
+          openStockView();
+          break;
+        case TOUCH_LIST_BUTTON:
+          closeStockView();
+          break;
+        case TOUCH_STOCK_RANGE: {
+          int r = target.id.toInt();
+          if (r < 0 || r >= RANGE_COUNT) break;
+          // Tapping the range already shown retries a failed update, but
+          // skips a pointless refresh if everything on screen is current.
+          if (r == (int)stockRange && stockError.length() == 0 &&
+              !stock_needs_refresh(stockRange)) break;
+          setStockRange((StockRange)r);
+          break;
+        }
+        case TOUCH_OPEN_CALENDAR:
+          openCalendar();
+          break;
+        default:
+          break;
       }
+    }
+  }
+
+  // --- Stock screen: back to the list when left alone, and keep the price
+  // current while it's up (only downloads when the data is old - see the
+  // TTLs in stock_data.cpp). ---
+  if (currentView == VIEW_STOCK) {
+    // Live market + working updates = stay up. A failed update (no WiFi, API
+    // limit) or the market shutting lets the timeout apply again - measured
+    // from the last touch, so after the close it goes back to the list on
+    // the next pass.
+    const StockQuote& sq = stock_quote();
+    bool liveMarket = sq.valid && sq.marketOpen && stockError.length() == 0;
+    if (!liveMarket && STOCK_VIEW_TIMEOUT_MS > 0 &&
+        millis() - stockViewSinceMs > STOCK_VIEW_TIMEOUT_MS) {
+      closeStockView();
+    } else if (wifi_setup_connected() && (long)(millis() - stockRetryAtMs) >= 0 &&
+               stock_configured() && stock_needs_refresh(stockRange)) {
+      updateStock(false);
     }
   }
 
@@ -470,14 +889,31 @@ void loop() {
     closePicker();
   }
 
+  // --- Calendar screen housekeeping: back to the list when left alone,
+  // redraw when the calendar changes or the date rolls over. ---
+  if (calScreen != CAL_NONE) {
+    if (CAL_IDLE_MS > 0 && millis() - calLastTouchMs > CAL_IDLE_MS) {
+      closeCalendar();
+    } else {
+      if (!calRedrawPending && (calSignature() != calShownSig || calToday() != calShownToday)) {
+        calRedrawPending = true;
+        calRedrawDueMs = millis() + CAL_REDRAW_DELAY_MS;
+      }
+      if (calRedrawPending && (long)(millis() - calRedrawDueMs) >= 0) renderCalendar();
+    }
+  }
+
   // --- Send requested from the phone web app. Same send as the board's
   // button; if the Join QR or the picker is up, it's closed first so the
   // board shows the list with "Sending to ..." like a normal send. ---
   size_t phoneSendIndex;
   if (send_request_take(phoneSendIndex)) {
-    bool overlayUp = qrScreenActive || pickerActive;
+    bool overlayUp = qrScreenActive || pickerActive || currentView == VIEW_STOCK ||
+                     calScreen != CAL_NONE;
     qrScreenActive = false;
     pickerActive = false;
+    currentView = VIEW_LIST;  // show the list with "Sending to ..." on it
+    calScreen = CAL_NONE;
     Serial.println("Send: requested from the web app.");
     send_request_set_state(sendListByEmail(phoneSendIndex, overlayUp));
   }
@@ -498,6 +934,8 @@ void loop() {
     scheduleRedraw(WEB_REDRAW_DELAY_MS);
   }
   if (redrawPending && !qrScreenActive && !pickerActive && !setupScreenShowing &&
+      currentView == VIEW_LIST &&
+      calScreen == CAL_NONE &&   // closing either screen redraws with the latest list
       (long)(millis() - redrawDueMs) >= 0) {  // rollover-safe
     redrawPending = false;
     redrawNow();

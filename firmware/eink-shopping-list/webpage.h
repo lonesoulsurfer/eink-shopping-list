@@ -11,7 +11,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Shopping List</title>
+<title>House Helper</title>
 <link rel="manifest" href="/manifest.json">
 <style>
   body { font-family: -apple-system, sans-serif; margin: 0; padding: 16px;
@@ -49,6 +49,8 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   .settings input { width: 100%; box-sizing: border-box; padding: 10px; font-size: 1em;
                     border: 1px solid #ccc; border-radius: 8px; margin-bottom: 8px; }
   .settings button { width: 100%; }
+  .settings select { width: 100%; box-sizing: border-box; padding: 10px; font-size: 1em;
+                     border: 1px solid #ccc; border-radius: 8px; margin-bottom: 8px; background: white; }
   .rcpt + .rcpt { border-top: 1px solid #e3e3e3; padding-top: 10px; }
   .rcptRow { display: flex; gap: 8px; }
   .rcptRow input:first-child { flex: 0 0 32%; }
@@ -62,7 +64,7 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
 </style>
 </head>
 <body>
-<h1>Shopping List</h1>
+<h1>House Helper</h1>
 <div id="whoLabel" style="font-size: 0.8em; color: #999; margin-bottom: 12px;"></div>
 <div id="offlineBanner"></div>
 
@@ -115,6 +117,50 @@ const char PAGE_HTML[] PROGMEM = R"HTML(
   <input type="password" id="mailPass" placeholder="Gmail app password" autocomplete="new-password">
   <button onclick="saveEmailSettings()">Save</button>
   <div id="mailStatus" class="hint"></div>
+</div>
+
+<h2>Share price</h2>
+<div class="settings">
+  <p class="hint">Adds a share price screen to the board (a button with the
+    ticker appears next to <b>Calendar</b>). Needs a free API key from
+    <b>twelvedata.com</b> - sign up, then copy the key from its dashboard.
+    Prices are in the stock's own currency (US dollars for US shares).</p>
+  <input type="password" id="stockKey" placeholder="Twelve Data API key" autocomplete="off">
+  <input type="text" id="stockSymbol" placeholder="Ticker, e.g. ANT" maxlength="12"
+         autocapitalize="characters" autocomplete="off">
+  <p class="hint">Optional: your holding, to show its value and profit/loss in
+    <b><span class="homeCur">AUD</span></b> (converted at a live exchange rate).
+    <b>Total invested</b> is what you paid for the shares in
+    <span class="homeCur">AUD</span>, not counting brokerage - if you bought in
+    several lots, add them up. Update both boxes whenever you buy or sell.
+    Leave blank or 0 for none. It's shown on the board to anyone who looks,
+    and anyone on your WiFi can see it here.</p>
+  <input type="number" id="stockShares" placeholder="Number of shares" min="0" step="any" inputmode="decimal">
+  <input type="number" id="stockInvested" placeholder="Total invested (AUD)" min="0" step="any" inputmode="decimal">
+  <button onclick="saveStockSettings()">Save</button>
+  <div id="stockStatus" class="hint"></div>
+</div>
+
+<h2>Calendar</h2>
+<div class="settings">
+  <p class="hint">The board shows one Google Calendar, read-only (add and change events in
+    the Google Calendar app as usual). Paste its <b>secret address</b>: on a computer, open
+    Google Calendar &gt; Settings (gear) &gt; click the calendar under "Settings for my
+    calendars" &gt; <b>Integrate calendar</b> &gt; <b>Secret address in iCal format</b>.
+    Anyone with that address can read the calendar, so keep it private. When adding events,
+    pick this calendar in the event's calendar drop-down, or they won't show on the board.</p>
+  <input type="text" id="calLink" placeholder="https://calendar.google.com/calendar/ical/.../basic.ics"
+         autocomplete="off" autocapitalize="off" spellcheck="false">
+  <label class="hint" for="tzSelect">Time zone</label>
+  <select id="tzSelect" onchange="tzChanged()"></select>
+  <input type="text" id="tzCustom" placeholder="POSIX time zone rule, e.g. AEST-10AEDT,M10.1.0,M4.1.0/3"
+         style="display:none" autocomplete="off" autocapitalize="off" spellcheck="false">
+  <button onclick="saveCalendarSettings()">Save</button>
+  <div class="toolbar" style="margin-top:8px">
+    <button onclick="refreshCalendar()" style="background:#555">Update now</button>
+    <button id="calRemove" onclick="removeCalendarLink()" style="background:#999">Remove link</button>
+  </div>
+  <div id="calStatus" class="hint"></div>
 </div>
 
 <h2>Settings</h2>
@@ -424,14 +470,14 @@ async function clearEverything() {
 async function resetConfig() {
   if (!confirm('This makes the board forget its WiFi network and restarts it into setup mode ' +
                '(use it after changing router or WiFi password). Your other settings are kept ' +
-               'and shown pre-filled. You\'ll need to join the "ShoppingList-Setup" WiFi ' +
+               'and shown pre-filled. You\'ll need to join the "HouseHelper-Setup" WiFi ' +
                'network on a phone to finish. Continue?')) return;
   try {
     await fetch('/api/reset-config', {method: 'POST'});
   } catch (e) {
     // expected - the board is restarting and dropping this connection
   }
-  alert('Board is restarting into setup mode. Connect to the "ShoppingList-Setup" ' +
+  alert('Board is restarting into setup mode. Connect to the "HouseHelper-Setup" ' +
         'WiFi network on a phone to reconfigure it.');
 }
 
@@ -656,6 +702,138 @@ async function saveEmailSettings() {
   loadEmailSettings();  // show what the board actually stored (e.g. default names)
 }
 
+// --- Share price settings ------------------------------------------------
+// Loaded once, like the email settings. The API key is never sent back by
+// the board - the box just says whether one is saved.
+async function loadStockSettings() {
+  try {
+    const cfg = await (await fetch('/api/settings/stock')).json();
+    document.getElementById('stockKey').value = '';
+    document.getElementById('stockKey').placeholder = cfg.keySet
+      ? 'API key saved - leave blank to keep it'
+      : 'Twelve Data API key';
+    document.getElementById('stockSymbol').value = cfg.symbol || '';
+    document.getElementById('stockShares').value = cfg.shares > 0 ? cfg.shares : '';
+    document.getElementById('stockInvested').value = cfg.invested > 0 ? cfg.invested : '';
+    const cur = cfg.homeCurrency || 'AUD';
+    document.querySelectorAll('.homeCur').forEach(el => { el.textContent = cur; });
+    document.getElementById('stockInvested').placeholder = 'Total invested (' + cur + ')';
+  } catch (e) {
+    // Board unreachable - leave the boxes as they are.
+  }
+}
+
+async function saveStockSettings() {
+  const status = document.getElementById('stockStatus');
+  const body = {
+    key: document.getElementById('stockKey').value.trim(),
+    symbol: document.getElementById('stockSymbol').value.trim(),
+    shares: parseFloat(document.getElementById('stockShares').value) || 0,
+    invested: parseFloat(document.getElementById('stockInvested').value) || 0,
+  };
+  status.textContent = 'Saving...';
+  try {
+    const res = await fetch('/api/settings/stock', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) { status.textContent = out.error || 'Not saved.'; return; }
+  } catch (e) {
+    status.textContent = "Couldn't reach the board - not saved. Try again on home WiFi.";
+    return;
+  }
+  status.textContent = 'Saved. Tap the ticker button on the board to see it.';
+  loadStockSettings();
+}
+
+// --- Calendar settings ---------------------------------------------------
+// Loaded once (not on the 5 s refresh, which would wipe a half-typed link).
+// The link is never sent back by the board, only whether one is saved.
+let calLinkSet = false;
+const CAL_STATES = {
+  notset: 'No calendar link saved yet.',
+  nowifi: 'Waiting for WiFi.',
+  notime: 'Waiting for the clock to be set from the internet.',
+  downloading: 'Downloading now...',
+};
+
+async function loadCalendarSettings() {
+  let cfg;
+  try { cfg = await (await fetch('/api/settings/calendar')).json(); } catch (e) { return; }
+  calLinkSet = !!cfg.linkSet;
+  const link = document.getElementById('calLink');
+  link.value = '';
+  link.placeholder = cfg.linkSet ? 'Link saved - paste a new one to replace it'
+                                 : 'https://calendar.google.com/calendar/ical/.../basic.ics';
+  document.getElementById('calRemove').style.display = cfg.linkSet ? '' : 'none';
+  const sel = document.getElementById('tzSelect');
+  sel.innerHTML = '';
+  (cfg.zones || []).forEach((label, i) => {
+    const o = document.createElement('option');
+    o.value = i; o.textContent = label; sel.appendChild(o);
+  });
+  const other = document.createElement('option');
+  other.value = -1; other.textContent = 'Other (advanced)'; sel.appendChild(other);
+  sel.value = cfg.tzIndex;
+  document.getElementById('tzCustom').value = cfg.tzCustom || '';
+  tzChanged();
+  showCalendarStatus(cfg);
+}
+
+function showCalendarStatus(cfg) {
+  const st = document.getElementById('calStatus');
+  let text = CAL_STATES[cfg.state] || '';
+  if (cfg.state === 'ok') text = 'Updated ' + cfg.updated + ' - ' + cfg.events + ' event' + (cfg.events === 1 ? '' : 's') + '.';
+  if (cfg.state === 'failed') {
+    text = 'Last update failed: ' + cfg.error + '.';
+    if (cfg.hasData) text += ' The board still shows the copy from ' + cfg.updated + '.';
+  }
+  st.textContent = text;
+}
+
+function tzChanged() {
+  const other = document.getElementById('tzSelect').value === '-1';
+  document.getElementById('tzCustom').style.display = other ? '' : 'none';
+}
+
+async function postCalendar(body, okText) {
+  const st = document.getElementById('calStatus');
+  st.textContent = 'Saving...';
+  try {
+    const res = await fetch('/api/settings/calendar', {
+      method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)
+    });
+    const out = await res.json().catch(() => ({}));
+    if (!res.ok) { st.textContent = out.error || 'Not saved.'; return; }
+  } catch (e) {
+    st.textContent = "Couldn't reach the board - not saved. Try again on home WiFi.";
+    return;
+  }
+  st.textContent = okText;
+  setTimeout(loadCalendarSettings, 6000);   // show the result of the download
+}
+
+function saveCalendarSettings() {
+  const body = {
+    link: document.getElementById('calLink').value.trim(),
+    tzIndex: parseInt(document.getElementById('tzSelect').value, 10),
+    tzCustom: document.getElementById('tzCustom').value.trim(),
+  };
+  postCalendar(body, body.link ? 'Saved. Downloading the calendar...' : 'Saved.');
+}
+
+function removeCalendarLink() {
+  if (!confirm('Remove the calendar link? The board stops showing the calendar.')) return;
+  postCalendar({removeLink: true, tzIndex: parseInt(document.getElementById('tzSelect').value, 10),
+                tzCustom: document.getElementById('tzCustom').value.trim()}, 'Link removed.');
+}
+
+async function refreshCalendar() {
+  try { await fetch('/api/calendar/refresh', {method: 'POST'}); } catch (e) {}
+  document.getElementById('calStatus').textContent = 'Updating...';
+  setTimeout(loadCalendarSettings, 6000);
+}
+
 // Firmware version, so people can tell whether their board is up to date.
 fetch('/api/version').then(r => r.json())
   .then(v => { document.getElementById('fwVersion').textContent = 'Firmware ' + v.version; })
@@ -664,6 +842,8 @@ fetch('/api/version').then(r => r.json())
 ensureWho();
 renderWhoLabel();
 loadEmailSettings();
+loadStockSettings();
+loadCalendarSettings();
 refresh();
 setInterval(refresh, 5000); // also re-tries the queue if we were offline
 </script>
@@ -673,8 +853,8 @@ setInterval(refresh, 5000); // also re-tries the queue if we were offline
 
 const char MANIFEST_JSON[] PROGMEM = R"JSON(
 {
-  "name": "Shopping List",
-  "short_name": "Shopping",
+  "name": "House Helper",
+  "short_name": "House Helper",
   "start_url": "/",
   "display": "standalone",
   "background_color": "#f4f4f2",
