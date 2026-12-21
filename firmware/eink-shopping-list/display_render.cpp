@@ -439,7 +439,7 @@ void display_render(const std::vector<FavoriteItem>& favorites,
     leftmostBtnX = stockX;
   }
 
-  // --- Title, plus the status line ("Sent to Nic", "No WiFi") ---
+  // --- Title, plus the status line ("Sent to Sam", "No WiFi") ---
   // Normally the status sits between the title and the buttons. With all
   // four buttons up there's only ~70px left there, so the status takes the
   // title's place until it clears - the title is the one thing everyone
@@ -453,7 +453,7 @@ void display_render(const std::vector<FavoriteItem>& favorites,
   } else {
     display_text(FONT_LARGE, "Shopping List", MARGIN_X, TITLE_Y);
     if (hasStatus) {
-      // Medium font: "Sent to Nic" needs 205px in FiraSans, 185px in Roboto 18.
+      // Medium font: a short name like "Sent to Sam" needs ~205px in FiraSans, ~185px in Roboto 18.
       String fitted = display_fit_text(FONT_MEDIUM, String(statusText), rightEdge - besideX);
       display_text(FONT_MEDIUM, fitted.c_str(), besideX, TITLE_Y - 2);
     }
