@@ -52,7 +52,7 @@ E-ink suits this really well. It's readable in any light and keeps showing the s
 
 No Arduino IDE needed. You'll need a computer with **Chrome or Edge** (Safari, Firefox and phones can't do this) and a USB-C cable that carries data.
 
-1. Go to the installer page: **<https://lonesoulsurfer.github.io/eink-shopping-list/>**
+1. Go to the installer page: **<https://lonesoulsurfer.github.io/house-helper/>**
 2. **Hold down the BOOT button** (the middle button on the board) while you plug the board into your computer, then let go. Without this, the board usually won't show up in the list.
 3. Click **Install**, pick the board from the list and click **Connect**.
 4. When asked about erasing: tick **Erase** the first time you install on a board. When **updating** a board that's already set up (including one running the older shopping-list-only firmware), leave it **unticked**, or you'll lose your list, WiFi and other settings.
@@ -110,7 +110,7 @@ These settings can quietly reset to defaults when you change the board, update o
 
 ### 4. Upload
 
-Download this repository (**Code > Download ZIP** at <https://github.com/lonesoulsurfer/eink-shopping-list>, then unzip), open `firmware/eink-shopping-list/eink-shopping-list.ino`, and upload.
+Download this repository (**Code > Download ZIP** at <https://github.com/lonesoulsurfer/house-helper>, then unzip), open `firmware/eink-shopping-list/eink-shopping-list.ino`, and upload.
 
 - **Check a port is selected.** The board name at the top of the IDE shows in bold with a USB symbol when a board and port are selected. Plain text with no symbol means no port: pick it under Tools > Port.
 - **Use the USB port.** Under Tools > Port, pick the COM port (Windows) or `/dev/cu...` port (Mac), not a network address. A network port means wireless upload, which asks for the update password from the setup page.
