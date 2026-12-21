@@ -6,7 +6,7 @@
 // Saved WiFi: the board shows the list and responds to touch immediately
 // while WiFi connects in the background. If the saved network can't be
 // reached for WIFI_STA_TRY_MS (router rebooting, router replaced), the
-// "ShoppingList-Setup" hotspot + setup page opens for WIFI_PORTAL_TIMEOUT_S,
+// "HouseHelper-Setup" hotspot + setup page opens for WIFI_PORTAL_TIMEOUT_S,
 // then closes and the board goes back to quietly retrying - repeating
 // forever, so it recovers by itself once the router is back, and anyone
 // who needs to re-run setup can still catch the hotspot.

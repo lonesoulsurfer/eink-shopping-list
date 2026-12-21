@@ -6,6 +6,9 @@
 #include "app_config.h"
 #include "send_request.h"
 #include "device_settings.h"
+#include "calendar_sync.h"
+#include "tz_list.h"
+#include "display_render.h"   // cal_format_clock
 #include <ESPAsyncWebServer.h>
 #include <ArduinoJson.h>
 
@@ -233,6 +236,123 @@ void web_server_begin(ListStore* store, FavoritesStore* favorites) {
       request_redraw();  // the Send button may appear or disappear
       req->send(200, "application/json", "{\"ok\":true}");
     });
+
+  // --- Share price screen settings: Twelve Data API key (write-only, like
+  // the Gmail app password), ticker, and an optional holding. ---
+
+  server.on("/api/settings/stock", HTTP_GET, [](AsyncWebServerRequest* req) {
+    JsonDocument doc;
+    doc["keySet"] = config_get_stock_api_key().length() > 0;
+    doc["symbol"] = config_get_stock_symbol();
+    doc["shares"] = config_get_stock_shares();
+    doc["invested"] = config_get_stock_invested();
+    doc["homeCurrency"] = HOME_CURRENCY;
+    String out;
+    serializeJson(doc, out);
+    req->send(200, "application/json", out);
+  });
+
+  // --- Calendar settings: the Google Calendar link and the time zone ---
+  // Like the Gmail app password, the link is write-only: anyone with it can
+  // read the calendar, so GET only says whether one is saved.
+
+  server.on("/api/settings/calendar", HTTP_GET, [](AsyncWebServerRequest* req) {
+    JsonDocument doc;
+    doc["linkSet"] = config_calendar_configured();
+    doc["tzIndex"] = config_get_tz_index();
+    doc["tzCustom"] = config_get_tz_custom();
+    JsonArray zones = doc["zones"].to<JsonArray>();
+    for (int i = 0; i < TIME_ZONE_COUNT; i++) zones.add(TIME_ZONES[i].label);
+
+    CalSyncStatus st;
+    calendar_sync_status(st);
+    static const char* const STATES[] = {"notset", "nowifi", "notime", "downloading", "ok", "failed"};
+    doc["state"] = STATES[st.state];
+    doc["hasData"] = st.hasData;
+    char t[16] = "";
+    if (st.hasData) cal_format_clock(st.lastOkLocal, t, sizeof t);
+    doc["updated"] = t;
+    doc["error"] = st.error;
+    doc["events"] = st.events;
+    String out;
+    serializeJson(doc, out);
+    req->send(200, "application/json", out);
+  });
+
+  server.on("/api/settings/stock", HTTP_POST, [](AsyncWebServerRequest* req) {},
+    nullptr,
+    [](AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t, size_t) {
+      JsonDocument doc;
+      if (!parseBody(req, data, len, doc)) return;
+      // Blank key field = keep the saved one (the page never has it).
+      String key = config_compact(doc["key"] | "");
+      if (key.length() == 0) key = config_get_stock_api_key();
+      String symbol = doc["symbol"] | "";
+      double shares = doc["shares"] | 0.0;
+      double invested = doc["invested"] | 0.0;
+      if (shares < 0 || invested < 0) {
+        req->send(400, "application/json", "{\"error\":\"Shares and amount invested can't be negative.\"}");
+        return;
+      }
+      config_set_stock(key, symbol, shares, invested);
+      config_save();
+      request_redraw();  // the list screen's stock button may appear
+      req->send(200, "application/json", "{\"ok\":true}");
+    });
+
+  server.on("/api/settings/calendar", HTTP_POST, [](AsyncWebServerRequest* req) {},
+    nullptr,
+    [](AsyncWebServerRequest* req, uint8_t* data, size_t len, size_t index, size_t total) {
+      // A long link plus JSON can arrive in more than one piece; this
+      // handler only deals with a body that came in one go (it always does
+      // at this size, but don't silently mis-parse if it ever doesn't).
+      if (index != 0 || len != total) {
+        req->send(413, "application/json", "{\"error\":\"Too long.\"}");
+        return;
+      }
+      JsonDocument doc;
+      if (!parseBody(req, data, len, doc)) return;
+
+      bool remove = doc["removeLink"] | false;
+      String link = doc["link"] | "";
+      String compact = config_compact(link);
+      if (compact.startsWith("webcal://")) compact = "https://" + compact.substring(9);
+      if (!remove && compact.length() > 0) {
+        if (compact.length() > MAX_CALENDAR_URL_BYTES) {
+          req->send(400, "application/json", "{\"error\":\"That link is too long.\"}");
+          return;
+        }
+        if (!config_calendar_url_looks_right(compact)) {
+          req->send(400, "application/json",
+                    "{\"error\":\"That doesn't look like a Google Calendar secret address. It should "
+                    "start with https://calendar.google.com/calendar/ical/ and end with .ics\"}");
+          return;
+        }
+      }
+      int tz = doc["tzIndex"] | config_get_tz_index();
+      String custom = doc["tzCustom"] | "";
+      custom.trim();
+      if (tz == TIME_ZONE_CUSTOM && (custom.length() == 0 || custom.length() > MAX_TZ_POSIX_BYTES)) {
+        req->send(400, "application/json", "{\"error\":\"Type the time zone rule for 'Other'.\"}");
+        return;
+      }
+      if (tz != TIME_ZONE_CUSTOM && (tz < 0 || tz >= TIME_ZONE_COUNT)) {
+        req->send(400, "application/json", "{\"error\":\"Unknown time zone.\"}");
+        return;
+      }
+
+      if (remove) config_set_calendar_url("");
+      else if (compact.length() > 0) config_set_calendar_url(compact);   // blank = keep
+      config_set_tz(tz, custom);
+      config_save();
+      calendar_sync_request();   // download / re-apply the time zone now
+      req->send(200, "application/json", "{\"ok\":true}");
+    });
+
+  server.on("/api/calendar/refresh", HTTP_POST, [](AsyncWebServerRequest* req) {
+    calendar_sync_request();
+    req->send(200, "application/json", "{\"ok\":true}");
+  });
 
   // --- Email the list from the phone ---
   // Only files the request; loop() does the actual send (see send_request.h)

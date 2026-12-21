@@ -1,5 +1,8 @@
 #include "wifi_setup.h"
 #include "app_config.h"
+#include "calendar_sync.h"
+#include "device_settings.h"
+#include "tz_list.h"
 #include <WiFiManager.h>
 #include <esp_wifi.h>
 
@@ -19,6 +22,9 @@ static WiFiManagerParameter* otaPasswordParam = nullptr;
 static WiFiManagerParameter* mailFromParam = nullptr;
 static WiFiManagerParameter* mailPassParam = nullptr;
 static WiFiManagerParameter* mailToParam = nullptr;
+static WiFiManagerParameter* calUrlParam = nullptr;
+static WiFiManagerParameter* tzParam = nullptr;   // hidden; set by the <select> below
+static String tzSelectHtml;                       // must outlive the portal
 
 bool wifi_setup_has_saved_credentials() {
   // The driver must be initialised before esp_wifi_get_config() returns
@@ -33,9 +39,58 @@ bool wifi_setup_connected() {
   return WiFi.status() == WL_CONNECTED;
 }
 
+// Escapes text for an HTML attribute or element.
+static String htmlEscape(const char* in) {
+  String out;
+  for (; *in; in++) {
+    switch (*in) {
+      case '&': out += "&amp;"; break;
+      case '<': out += "&lt;"; break;
+      case '>': out += "&gt;"; break;
+      case '"': out += "&quot;"; break;
+      case '\'': out += "&#39;"; break;
+      default: out += *in;
+    }
+  }
+  return out;
+}
+
 static void addPortalFields() {
   // Pre-filled with the current values, so re-running setup (e.g. just to
   // change one setting) doesn't mean retyping everything.
+
+  // --- Time zone (first: the calendar and clock need it) ---
+  // WiFiManager has no drop-down field, so a hidden field carries the value
+  // and a plain <select> fills it in.
+  int tzNow = config_get_tz_index();
+  char tzVal[8];
+  snprintf(tzVal, sizeof tzVal, "%d", tzNow);
+  tzSelectHtml = "<p style='font-size:0.85em;color:#555;margin:14px 0 6px;'>"
+                 "Time zone (for the clock and calendar):</p>"
+                 "<select style='width:100%;padding:8px;font-size:1em;' "
+                 "onchange=\"document.getElementById('tz_idx').value=this.value\">";
+  for (int i = 0; i < TIME_ZONE_COUNT; i++) {
+    tzSelectHtml += "<option value='" + String(i) + "'" + (i == tzNow ? " selected" : "") + ">" +
+                    htmlEscape(TIME_ZONES[i].label) + "</option>";
+  }
+  if (tzNow == TIME_ZONE_CUSTOM) {
+    tzSelectHtml += "<option value='-1' selected>Other (set in the phone app)</option>";
+  }
+  tzSelectHtml += "</select>";
+  static WiFiManagerParameter tzSelect(tzSelectHtml.c_str());
+  tzParam = new WiFiManagerParameter("tz_idx", "", tzVal, 4, "type='hidden'", WFM_NO_LABEL);
+
+  // --- Calendar ---
+  static WiFiManagerParameter calInfo(
+      "<p style='font-size:0.85em;color:#555;margin:14px 0 6px;'>"
+      "Optional: show your family's Google Calendar. On a computer, open Google "
+      "Calendar &gt; Settings &gt; click the calendar &gt; <b>Integrate calendar</b> "
+      "&gt; copy the <b>Secret address in iCal format</b> and paste it here. "
+      "Anyone with that address can read the calendar, so keep it private. "
+      "You can also add it later in the phone app.</p>");
+  calUrlParam = new WiFiManagerParameter(
+      "cal_url", "Google Calendar secret address (optional)",
+      config_get_calendar_url().c_str(), MAX_CALENDAR_URL_BYTES, "autocomplete='off'");
   static WiFiManagerParameter pushoverInfo(
       "<p style='font-size:0.85em;color:#555;margin-bottom:6px;'>"
       "Optional: get a phone notification the moment someone marks an "
@@ -66,7 +121,7 @@ static void addPortalFields() {
 
   static WiFiManagerParameter mailInfo(
       "<p style='font-size:0.85em;color:#555;margin:14px 0 6px;'>"
-      "Optional: a <b>Send</b> button on the board emails the list to one "
+      "Optional: a <b>Send</b> button on the board emails the shopping list to one "
       "person. Needs a Gmail account to send from, with 2-Step Verification "
       "on, and an <b>app password</b> (Google Account &gt; Security &gt; App "
       "passwords) - your normal password won't work. An app password can "
@@ -87,6 +142,10 @@ static void addPortalFields() {
       "mail_to", "Send list to (email address - add more later in the web app)",
       firstTo.c_str(), 95, "type='email' autocomplete='off'");
 
+  wm.addParameter(&tzSelect);
+  wm.addParameter(tzParam);
+  wm.addParameter(&calInfo);
+  wm.addParameter(calUrlParam);
   wm.addParameter(&pushoverInfo);
   wm.addParameter(pushoverTokenParam);
   wm.addParameter(pushoverKeyParam);
@@ -102,6 +161,8 @@ static void addPortalFields() {
 // after someone actually completed the portal - a plain reconnect with
 // saved WiFi never touches these settings.
 static void savePortalFields() {
+  config_set_tz(atoi(tzParam->getValue()), config_get_tz_custom());
+  config_set_calendar_url(String(calUrlParam->getValue()));
   config_set_pushover_token(String(pushoverTokenParam->getValue()));
   config_set_pushover_key(String(pushoverKeyParam->getValue()));
 
@@ -128,6 +189,7 @@ static void savePortalFields() {
   }
   config_set_recipients(rcpts);
   config_save();
+  calendar_sync_request();   // new link / time zone: fetch straight away
 }
 
 static void enterStaTrying() {
@@ -143,10 +205,10 @@ static void enterPortal() {
   // go back to trying the saved network. Without saved WiFi there's nothing
   // else to try, so it stays open until someone completes setup.
   wm.setConfigPortalTimeout(hadSavedCredentials ? WIFI_PORTAL_TIMEOUT_S : 0);
-  wm.startConfigPortal("ShoppingList-Setup");  // returns at once (non-blocking)
+  wm.startConfigPortal(SETUP_HOTSPOT_NAME);  // returns at once (non-blocking)
   state = ST_PORTAL;
   stateSinceMs = millis();
-  Serial.println("WiFi: setup hotspot \"ShoppingList-Setup\" open.");
+  Serial.println("WiFi: setup hotspot \"" SETUP_HOTSPOT_NAME "\" open.");
 }
 
 void wifi_setup_start() {
@@ -157,7 +219,7 @@ void wifi_setup_start() {
   wm.setConnectTimeout(30);
   // Deliberately NOT calling wm.setAPClientCheck(true). That keeps the
   // portal alive while any device is joined to the hotspot - and a phone
-  // that did setup once may auto-rejoin the open "ShoppingList-Setup"
+  // that did setup once may auto-rejoin the open "HouseHelper-Setup"
   // network, which would pin the portal open indefinitely. The default
   // web-client check (active page use extends the timeout) is enough to
   // protect someone mid-setup.

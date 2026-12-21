@@ -80,7 +80,7 @@ bool email_send(const String& to, const String& subject, const String& body, Str
 
   bool ok =
       expect(c, 220, err) &&
-      cmd(c, "EHLO shoppinglist", 250, err) &&
+      cmd(c, "EHLO househelper", 250, err) &&
       cmd(c, "AUTH LOGIN", 334, err) &&
       cmd(c, base64::encode(from), 334, err) &&
       cmd(c, base64::encode(pass), 235, err) &&
@@ -89,7 +89,7 @@ bool email_send(const String& to, const String& subject, const String& body, Str
       cmd(c, "DATA", 354, err);
 
   if (ok) {
-    c.print("From: Shopping List <" + from + ">\r\n");
+    c.print("From: House Helper <" + from + ">\r\n");
     c.print("To: <" + to + ">\r\n");
     c.print("Subject: " + subject + "\r\n");
     c.print("MIME-Version: 1.0\r\n");

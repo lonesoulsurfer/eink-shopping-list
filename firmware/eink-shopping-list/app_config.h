@@ -52,6 +52,43 @@ std::vector<Recipient> config_get_email_recipients();   // only those with an em
 void config_set_recipients(const std::vector<Recipient>& recipients);
 bool config_email_enabled();
 
+// --- Stock screen (see stock_data.h) ---
+// Twelve Data API key (free at twelvedata.com), the ticker to show, and an
+// optional holding: number of shares, and the total amount invested in
+// HOME_CURRENCY (device_settings.h) - share cost only, no fees. With shares
+// at 0 the board shows no position line; with invested at 0 it shows the
+// holding's value but no profit/loss. Note the holding is shown on the board
+// to anyone in the kitchen, and readable by anyone on the home WiFi via the
+// web app.
+static const size_t MAX_STOCK_KEY_BYTES = 64;
+static const size_t MAX_STOCK_SYMBOL_BYTES = 12;
+String config_get_stock_api_key();
+String config_get_stock_symbol();
+double config_get_stock_shares();
+double config_get_stock_invested();
+void config_set_stock(const String& apiKey, const String& symbol, double shares, double invested);
+
+// --- Calendar ---
+// The Google Calendar "secret address in iCal format". Anyone with this link
+// can read the calendar, so the phone app never shows it back - it only says
+// whether one is saved (same rule as the Gmail app password).
+static const size_t MAX_CALENDAR_URL_BYTES = 512;
+static const size_t MAX_TZ_POSIX_BYTES = 64;
+String config_get_calendar_url();
+void config_set_calendar_url(const String& url);   // "" removes it
+bool config_calendar_configured();
+// True for the kind of link this version can read. Doesn't check that it
+// works - only the download does that.
+bool config_calendar_url_looks_right(const String& url);
+
+// Time zone: an index into TIME_ZONES (tz_list.h), or TIME_ZONE_CUSTOM to use
+// a POSIX string typed into the phone app.
+int config_get_tz_index();
+String config_get_tz_custom();
+void config_set_tz(int index, const String& customPosix);
+String config_get_tz_posix();   // the rule string to give the clock
+String config_get_tz_names();   // IANA names for the zone (may be "")
+
 // Mobile numbers: keeps a leading + and the digits, drops spaces, dashes,
 // dots and brackets ("0412 345 678" -> "0412345678"). Returns "" if what's
 // left doesn't look like a phone number (6 to 15 digits).

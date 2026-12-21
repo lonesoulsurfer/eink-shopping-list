@@ -1,8 +1,10 @@
 #include "app_config.h"
 #include "store_lock.h"
 #include "store_limits.h"   // utf8Truncate
+#include "tz_list.h"
 #include <Preferences.h>
 #include <ArduinoJson.h>
+#include "device_settings.h"  // STOCK_DEFAULT_SYMBOL
 
 static Preferences prefs;
 static const char* NVS_NAMESPACE = "shopcfg";
@@ -14,6 +16,24 @@ static String otaPassword;
 static String emailFrom;
 static String emailAppPass;
 static std::vector<Recipient> recipients;
+static String stockKey;
+static String stockSymbol;
+static double stockShares = 0;
+static double stockInvested = 0;  // total, in HOME_CURRENCY
+
+// Ticker: upper case, letters/digits/dot/dash only ("brk.b" -> "BRK.B").
+static String cleanSymbol(const String& s) {
+  String out;
+  for (size_t i = 0; i < s.length() && out.length() < MAX_STOCK_SYMBOL_BYTES; i++) {
+    char c = toupper((unsigned char)s[i]);
+    if (isalnum((unsigned char)c) || c == '.' || c == '-') out += c;
+  }
+  return out.length() > 0 ? out : String(STOCK_DEFAULT_SYMBOL);
+}
+
+static String calendarUrl;
+static int tzIndex = 0;
+static String tzCustom;
 
 String config_compact(const String& s) {
   String out;
@@ -68,7 +88,16 @@ void config_load() {
   emailFrom = prefs.getString("mail_from", "");
   emailAppPass = prefs.getString("mail_pass", "");
   String rcptJson = prefs.getString("mail_rcpts", "");
+  stockKey = prefs.getString("stk_key", "");
+  stockSymbol = cleanSymbol(prefs.getString("stk_sym", STOCK_DEFAULT_SYMBOL));
+  stockShares = prefs.getDouble("stk_shares", 0);
+  stockInvested = prefs.getDouble("stk_inv", 0);
+  calendarUrl = prefs.getString("cal_url", "");
+  tzIndex = prefs.getInt("tz_idx", 0);
+  tzCustom = prefs.getString("tz_custom", "");
   prefs.end();
+  if (tzIndex != TIME_ZONE_CUSTOM && (tzIndex < 0 || tzIndex >= TIME_ZONE_COUNT)) tzIndex = 0;
+  if (tzIndex == TIME_ZONE_CUSTOM && tzCustom.length() == 0) tzIndex = 0;
 
   recipients.clear();
   JsonDocument doc;
@@ -94,7 +123,27 @@ void config_save() {
   prefs.putString("mail_from", emailFrom);
   prefs.putString("mail_pass", emailAppPass);
   prefs.putString("mail_rcpts", recipientsToJson());
+  prefs.putString("stk_key", stockKey);
+  prefs.putString("stk_sym", stockSymbol);
+  prefs.putDouble("stk_shares", stockShares);
+  prefs.putDouble("stk_inv", stockInvested);
+  prefs.putString("cal_url", calendarUrl);
+  prefs.putInt("tz_idx", tzIndex);
+  prefs.putString("tz_custom", tzCustom);
   prefs.end();
+}
+
+String config_get_stock_api_key() { StoreLock l(cfgMutex); return stockKey; }
+String config_get_stock_symbol() { StoreLock l(cfgMutex); return stockSymbol; }
+double config_get_stock_shares() { StoreLock l(cfgMutex); return stockShares; }
+double config_get_stock_invested() { StoreLock l(cfgMutex); return stockInvested; }
+
+void config_set_stock(const String& apiKey, const String& symbol, double shares, double invested) {
+  StoreLock l(cfgMutex);
+  stockKey = utf8Truncate(config_compact(apiKey), MAX_STOCK_KEY_BYTES);
+  stockSymbol = cleanSymbol(symbol);
+  stockShares = (shares > 0 && shares < 1e9) ? shares : 0;
+  stockInvested = (invested > 0 && invested < 1e12) ? invested : 0;
 }
 
 String config_get_pushover_token() { StoreLock l(cfgMutex); return pushoverToken; }
@@ -150,4 +199,50 @@ bool config_email_enabled() {
   for (const auto& r : recipients)
     if (r.email.length() > 0) return true;
   return false;
+}
+
+// --- Calendar ---
+
+String config_get_calendar_url() { StoreLock l(cfgMutex); return calendarUrl; }
+
+void config_set_calendar_url(const String& url) {
+  StoreLock l(cfgMutex);
+  String u = config_compact(url);   // pasted links often carry spaces/newlines
+  // "webcal://" is the same feed; Google itself always gives https.
+  if (u.startsWith("webcal://")) u = "https://" + u.substring(9);
+  calendarUrl = u.length() <= MAX_CALENDAR_URL_BYTES ? u : String("");
+}
+
+bool config_calendar_configured() { StoreLock l(cfgMutex); return calendarUrl.length() > 0; }
+
+bool config_calendar_url_looks_right(const String& url) {
+  // Google-only in this version: the board only carries Google's
+  // certificates (google_roots.h), so any other host would fail anyway.
+  return url.startsWith("https://calendar.google.com/calendar/ical/") && url.endsWith(".ics");
+}
+
+int config_get_tz_index() { StoreLock l(cfgMutex); return tzIndex; }
+String config_get_tz_custom() { StoreLock l(cfgMutex); return tzCustom; }
+
+void config_set_tz(int index, const String& customPosix) {
+  StoreLock l(cfgMutex);
+  String c = customPosix;
+  c.trim();
+  if (index == TIME_ZONE_CUSTOM) {
+    if (c.length() == 0 || c.length() > MAX_TZ_POSIX_BYTES) return;   // keep the old setting
+    tzIndex = TIME_ZONE_CUSTOM;
+    tzCustom = c;
+  } else if (index >= 0 && index < TIME_ZONE_COUNT) {
+    tzIndex = index;
+  }
+}
+
+String config_get_tz_posix() {
+  StoreLock l(cfgMutex);
+  return tzIndex == TIME_ZONE_CUSTOM ? tzCustom : String(TIME_ZONES[tzIndex].posix);
+}
+
+String config_get_tz_names() {
+  StoreLock l(cfgMutex);
+  return tzIndex == TIME_ZONE_CUSTOM ? String("") : String(TIME_ZONES[tzIndex].names);
 }

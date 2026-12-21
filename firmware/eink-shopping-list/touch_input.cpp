@@ -32,6 +32,23 @@ static bool pressed = false;
 static unsigned long lastSeenTouchMs = 0;
 static const unsigned long RELEASE_MS = 150;
 
+// Pinch: finger spacing when the second finger first appeared, and the most
+// recent spacing while both were down. Judged once, on release. Ratios well
+// away from 1.0 so an untidy two-finger tap doesn't count as a pinch.
+static bool twoFingers = false;
+static float startSpread = 0;
+static float lastSpread = 0;
+static const float PINCH_OUT_RATIO = 1.35f;
+static const float PINCH_IN_RATIO = 0.74f;
+static const float MIN_SPREAD_PX = 40.0f;   // fingers closer than this = one blob
+
+// The GT911 reports up to 5 fingers, and SensorLib writes orientation fixes
+// into one array slot PER FINGER ON THE GLASS - not per slot requested. So
+// the arrays must hold 5, even though we only use the first two. (The
+// previous version passed single int16_t's, so a two-finger touch wrote past
+// them on the stack.)
+static const uint8_t GT911_MAX_POINTS = 5;
+
 void touch_init() {
   Wire.begin(BOARD_SDA_PIN, BOARD_SCL_PIN);
 
@@ -71,17 +88,33 @@ void touch_init() {
   Serial.println("Touch ready.");
 }
 
-bool touch_poll(TapPoint& point) {
-  if (!touchReady) return false;
+TouchEvent touch_poll(TapPoint& point) {
+  if (!touchReady) return TOUCH_EVENT_NONE;
 
   unsigned long now = millis();
-  int16_t x, y;
-  uint8_t touched = touch.getPoint(&x, &y, 1);
+  int16_t xs[GT911_MAX_POINTS] = {0};
+  int16_t ys[GT911_MAX_POINTS] = {0};
+  uint8_t touched = touch.getPoint(xs, ys, 2);
 
   if (touched) {
     lastSeenTouchMs = now;
-    if (pressed) return false;  // same press still in progress
+
+    // Spacing between the first two fingers. Rotation/mirroring doesn't
+    // change a distance, so raw coordinates are fine here.
+    if (touched >= 2) {
+      float dx = xs[0] - xs[1];
+      float dy = ys[0] - ys[1];
+      float spread = sqrtf(dx * dx + dy * dy);
+      if (!twoFingers) {
+        twoFingers = true;
+        startSpread = spread;
+      }
+      lastSpread = spread;
+    }
+
+    if (pressed) return TOUCH_EVENT_NONE;  // same press still in progress
     pressed = true;
+    int16_t x = xs[0], y = ys[0];
 #if SCREEN_ROTATE_180
     // The display is drawn rotated 180 degrees (see display_render.cpp),
     // so flip the tap the same way to keep it in drawing coordinates.
@@ -90,11 +123,23 @@ bool touch_poll(TapPoint& point) {
 #endif
     point.x = x;
     point.y = y;
-    return true;
+    return TOUCH_EVENT_TAP;
   }
 
   if (pressed && (now - lastSeenTouchMs > RELEASE_MS)) {
-    pressed = false;  // finger genuinely lifted
+    pressed = false;  // finger(s) genuinely lifted
+    if (twoFingers) {
+      twoFingers = false;
+      Serial.printf("Pinch: spread %.0f -> %.0f px\n", startSpread, lastSpread);
+      // Only the starting spread is checked: a pinch-in legitimately ends
+      // with the fingers close together (the GT911 may even merge them into
+      // one point, in which case lastSpread is the last two-finger reading).
+      if (startSpread >= MIN_SPREAD_PX) {
+        float ratio = lastSpread / startSpread;
+        if (ratio >= PINCH_OUT_RATIO) return TOUCH_EVENT_PINCH_OUT;
+        if (ratio <= PINCH_IN_RATIO) return TOUCH_EVENT_PINCH_IN;
+      }
+    }
   }
-  return false;
+  return TOUCH_EVENT_NONE;
 }
